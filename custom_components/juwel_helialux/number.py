@@ -4,7 +4,8 @@ from homeassistant.const import UnitOfTime
 from homeassistant.helpers.storage import Store
 from homeassistant.util import slugify
 from .const import DOMAIN
-import asyncio
+import math
+from homeassistant.exceptions import HomeAssistantError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -52,12 +53,21 @@ class HelialuxNumberEntity(NumberEntity):
 
     async def async_set_native_value(self, value):
         """Set the value."""
-        self._state = float(value)
-        # Store the value in the coordinator
-        self.coordinator.data[f"{self._attr_translation_key}"] = self._state
+        value = self._validated_value(value)
+        await self._store.async_save({"value": value})
+        self._state = value
+        self.coordinator.simulation_settings[self._attr_translation_key] = value
         self.async_write_ha_state()
-        await self._store.async_save({"value": self._state})
         _LOGGER.debug(f"Set {self.entity_id} to {value} {self._attr_native_unit_of_measurement}")
+
+    def _validated_value(self, value):
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as err:
+            raise HomeAssistantError("Invalid simulation setting") from err
+        if not math.isfinite(number) or not self._attr_native_min_value <= number <= self._attr_native_max_value:
+            raise HomeAssistantError("Simulation setting is out of range")
+        return number
 
     async def async_update(self):
         """Update the state from HA data."""
@@ -74,8 +84,11 @@ class HelialuxNumberEntity(NumberEntity):
         await super().async_added_to_hass()
         data = await self._store.async_load()
         if data and "value" in data:
-            self._state = float(data["value"])
-            _LOGGER.debug(f"Restored {self.entity_id} to {self._state} {self._attr_native_unit_of_measurement}")
+            try:
+                self._state = self._validated_value(data["value"])
+            except HomeAssistantError:
+                _LOGGER.warning("Ignoring invalid stored setting for %s", self.entity_id)
+        self.coordinator.simulation_settings[self._attr_translation_key] = self._state
 
 
 class HelialuxColorSimulationDuration(HelialuxNumberEntity):
@@ -112,61 +125,29 @@ class HelialuxDaytimeSimulationPosition(HelialuxNumberEntity):
         return "mdi:clock-time-five"
     
     async def async_set_native_value(self, value):
-        """Set the value and update the device if daytime simulation is active."""
-        old_value = self._state
-        self._state = float(value)
-        
-        # Store the value
-        self.coordinator.data["daytime_simulation_position"] = self._state
-        self.async_write_ha_state()
-        await self._store.async_save({"value": self._state})
-        
-        _LOGGER.debug(f"Set {self.entity_id} to {value} hours")
-        
-        # Check if daytime simulation is currently active
-        is_daytime_active = self.coordinator.data.get("manualDaytimeSimulationEnabled") == "On"
-        
-        if is_daytime_active:
-            _LOGGER.debug("Daytime simulation is active, updating device position")
-            
-            # Convert hours to minutes since midnight
-            target_minutes = int(self._state * 60)
-            target_minutes = max(0, min(1440, target_minutes))
-            
-            # Get the current duration
-            duration_entity = f"number.{self.tank_id}_manual_daytime_simulation_duration"
-            duration_state = self.hass.states.get(duration_entity)
-            
-            if duration_state is None:
-                duration_minutes = 60
-            else:
-                try:
-                    duration_hours = float(duration_state.state)
-                    duration_minutes = int(duration_hours * 60)
-                    duration_minutes = max(1, min(1440, duration_minutes))
-                except (ValueError, TypeError):
-                    duration_minutes = 60
-            
-            # Format duration as HH:MM
-            duration_hours = duration_minutes // 60
-            duration_mins = duration_minutes % 60
-            duration_formatted = f"{duration_hours:02d}:{duration_mins:02d}"
-            
-            # Update the device with new position while keeping simulation active
-            try:
-                await self.coordinator.helialux.update_daytime_simulation_position(
-                    target_minutes=target_minutes,
-                    duration=duration_formatted
+        """Update a running simulation before saving the requested position."""
+        value = self._validated_value(value)
+        if (
+            self.coordinator.last_update_success
+            and self.coordinator.data.get("manualDaytimeSimulationEnabled") == "On"
+        ):
+            async def command():
+                # Another command may have stopped the simulation while we waited.
+                if (
+                    not self.coordinator.last_update_success
+                    or self.coordinator.data.get("manualDaytimeSimulationEnabled") != "On"
+                ):
+                    return
+                controller = self.coordinator.helialux
+                duration = self.coordinator.simulation_minutes("manual_daytime_simulation_duration")
+                await controller.update_daytime_simulation_position(
+                    target_minutes=int(value * 60),
+                    duration=controller.nr_mins_to_formatted(duration),
                 )
-                _LOGGER.debug(f"Updated device position to {target_minutes} minutes")
-                
-                # Small delay then refresh
-                await asyncio.sleep(0.5)
-                await self.coordinator.async_refresh()
-                
-            except Exception as e:
-                _LOGGER.error(f"Error updating daytime simulation position: {e}")
-    
+
+            await self.coordinator.async_execute_command(command)
+        await super().async_set_native_value(value)
+
     def _update_state(self):
         """Update from coordinator if needed."""
         # If the device has a current simulated time position, we could read it here

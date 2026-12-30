@@ -1,5 +1,6 @@
 import logging
 from homeassistant.components.select import SelectEntity
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.util import slugify
@@ -13,7 +14,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     tank_name = config_entry.data[CONF_TANK_NAME]
     profile_select = JuwelHelialuxProfileSelect(coordinator, tank_name)
     _LOGGER.debug("Created Profile Select entity: %s", profile_select)
-    async_add_entities([profile_select], True)
+    async_add_entities([profile_select])
 
 class JuwelHelialuxProfileSelect(CoordinatorEntity, SelectEntity):
     """Select entity to allow choosing a profile from the Helialux controller."""
@@ -33,6 +34,11 @@ class JuwelHelialuxProfileSelect(CoordinatorEntity, SelectEntity):
         _LOGGER.debug("Device info for select entity %s: %s", self._attr_unique_id, self._attr_device_info)
 
     @property
+    def available(self):
+        """Do not offer a stale profile list as a writable selection."""
+        return super().available and self.coordinator.profiles_available
+
+    @property
     def options(self):
         """Return available profile options (clean names for display)."""
         return self.coordinator.data.get("available_profiles", [])
@@ -43,34 +49,18 @@ class JuwelHelialuxProfileSelect(CoordinatorEntity, SelectEntity):
         return self.coordinator.data.get("current_profile", "offline")
 
     async def async_select_option(self, option: str):
-        """Change the profile when selected in Home Assistant."""
-        _LOGGER.debug(f"Changing profile to: {option}")
-        if not option or option not in self.options:
-            _LOGGER.error(f"Invalid profile selected: {option}. Valid options are: {self.options}")
-            return
-        clean_profile_names = self.coordinator.data.get("available_profiles", [])
-        full_profile_names = self.coordinator.data.get("full_profile_names", [])
-        if not clean_profile_names or not full_profile_names:
-            _LOGGER.error("Profile names are not available in coordinator data.")
-            return
-        try:
-            index = clean_profile_names.index(option)
-            full_profile_name = full_profile_names[index]
-        except ValueError:
-            _LOGGER.error(f"Profile '{option}' not found in available profiles.")
-            return
+        """Change the profile and read back controller state."""
+        async def command():
+            if not self.coordinator.profiles_available:
+                raise HomeAssistantError("The controller profile list is unavailable")
+            clean_names = self.coordinator.data.get("available_profiles", [])
+            full_names = self.coordinator.data.get("full_profile_names", [])
+            if option not in clean_names or len(clean_names) != len(full_names):
+                raise HomeAssistantError(f"Invalid or unavailable profile: {option}")
+            full_name = full_names[clean_names.index(option)]
+            await self.coordinator.helialux.set_profile(full_name, option)
 
-        _LOGGER.debug(f"Attempting to change profile: {option} -> Full Name: {full_profile_name}")
-        success = await self.coordinator.helialux.set_profile(full_profile_name, option)
-        if not success:
-            _LOGGER.error(f"Profile change failed for: {option} (Full Name: {full_profile_name})")
-        if success:
-            self.coordinator.data["current_profile"] = option
-            self.async_write_ha_state()
-            _LOGGER.debug(f"Profile changed successfully to {option}")
-            await self.coordinator.async_request_refresh()            
-        else:
-            _LOGGER.error(f"Failed to change profile to: {option}")
+        await self.coordinator.async_execute_command(command)
 
     async def async_added_to_hass(self):
         """Ensure options are updated when the entity is added."""
