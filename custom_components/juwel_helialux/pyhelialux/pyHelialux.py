@@ -1,6 +1,7 @@
 # Original pyHelialux by moretea (https://github.com/moretea/pyHelialux)
 # Updated to work with Home Assistant by MrSleeps (https://github.com/MrSleeps/pyHelialuxHomeAssistant)
 
+import ast
 import aiohttp
 import asyncio
 import logging
@@ -11,9 +12,18 @@ _LOGGER = logging.getLogger(__name__)
 # Code added by @gehrausundspiel
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=10)
 
+# Only parse literal assignments; never execute the controller's JavaScript.
+_STRING = r"""(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")"""
+_VALUE = rf"(?:{_STRING}|\d+)"
 STATUS_VARS_REGEX = re.compile(
-    r"(?P<name>[a-zA-Z0-9]+)=((?P<number>\d+)|'(?P<string>[^']+)'|\[(?P<digit_list>(\d+,?)+)\]|\[(?P<string_list>(\"([^\"]+)\",?)+)\]);"
+    rf"(?<![\w$])(?P<name>[a-zA-Z_$][\w$]*)\s*=\s*"
+    rf"(?P<value>{_VALUE}|\[\s*(?:{_VALUE}\s*(?:,\s*{_VALUE}\s*)*,?\s*)?\])\s*;"
 )
+
+
+class HelialuxError(RuntimeError):
+    """Controller communication or response error."""
+
 
 class Controller:
     """Base Representation of a HeliaLux SmartController"""
@@ -69,19 +79,19 @@ class Controller:
         """Extract the variables and their values from a minimal javascript file."""
         output = {}
         for match in STATUS_VARS_REGEX.finditer(status_vars):
-            if match["number"] is not None:
-                value = int(match["number"])
-            elif match["string"] is not None:
-                value = match["string"]
-            elif match["digit_list"] is not None:
-                value = [int(x) for x in match["digit_list"].split(",")]
-            elif match["string_list"] is not None:
-                value = [x[1:-1] for x in match["string_list"].split(",")]  # strip the quotes
-            else:
-                assert False
+            try:
+                value = match["value"]
+                def parse_literal(token):
+                    return int(token) if token.isdecimal() else ast.literal_eval(token)
 
-            output[match["name"]] = value
-        return output    
+                output[match["name"]] = (
+                    [parse_literal(token) for token in re.findall(_VALUE, value)]
+                    if value.startswith("[")
+                    else parse_literal(value)
+                )
+            except (ValueError, SyntaxError) as err:
+                raise HelialuxError(f"Invalid controller variable: {match['name']}") from err
+        return output
 
     async def _statusvars(self):
         """Fetch statusvars.js asynchronously."""
@@ -139,6 +149,16 @@ class Controller:
             statusvars = self.parse_status_vars(statusvars_text)
             _LOGGER.debug("Parsed statusvars: %s", statusvars)
 
+            brightness = statusvars.get("brightness")
+            if (
+                not isinstance(brightness, list)
+                or len(brightness) < 4
+                or any(type(value) is not int or not 0 <= value <= 100 for value in brightness[:4])
+                or any(statusvars.get(key) not in (0, 1) for key in ("csimact", "tsimact"))
+                or type(statusvars.get("tsimtime")) is not int
+            ):
+                raise HelialuxError("Invalid controller status response")
+
             return {
                 "currentProfile": statusvars.get("profile", "offline"),  # Use .get() to avoid KeyError
                 "currentWhite": statusvars["brightness"][0],
@@ -162,7 +182,11 @@ class Controller:
             _LOGGER.debug("Parsed wpvars: %s", wpvars)
 
             # Clean profile names (without prefixes) for display
-            clean_profile_names = wpvars.get("profnames", [])
+            clean_profile_names = wpvars.get("profnames")
+            if not isinstance(clean_profile_names, list) or not all(
+                isinstance(name, str) for name in clean_profile_names
+            ):
+                raise HelialuxError("Invalid controller profile response")
             # Full profile names (with prefixes) for device communication
             full_profile_names = [f"P{i+1} | {name}" for i, name in enumerate(clean_profile_names)]
             profile_selection = wpvars.get("profsel", [])
@@ -221,174 +245,71 @@ class Controller:
             _LOGGER.error(f"Missing key in parsed data: {e}")
             return {}
 
+    async def _post_command(self, path, data, operation, *, headers=None):
+        """Send a command and report transport and HTTP errors to the caller."""
+        try:
+            session = await self._get_session()
+            async with session.post(
+                f"{self._url}/{path}", data=data, headers=headers
+            ) as response:
+                await response.text()
+                if response.status != 200:
+                    raise HelialuxError(f"{operation}: HTTP {response.status}")
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+            raise HelialuxError(f"{operation}: {err}") from err
+
     async def set_manual_color(self, white, blue, green, red):
-        """Set manual color asynchronously."""
-        session = await self._get_session()
-        url = f"{self._url}/stat"
-        
-        # Ensure values are in correct range (0-100) without double normalization
+        """Set manual color using the controller's 0–100 channel scale."""
         params = {
             "action": 10,
-            "ch1": min(100, max(0, round(white))),  # Directly use 0-100 values
+            "ch1": min(100, max(0, round(white))),
             "ch2": min(100, max(0, round(blue))),
             "ch3": min(100, max(0, round(green))),
             "ch4": min(100, max(0, round(red))),
         }
-
-        _LOGGER.debug("Sending color update to Juwel: %s", params)
-
-        try:
-            async with session.post(url, data=params) as response:
-                response_text = await response.text()
-                _LOGGER.debug("Juwel Response: %s", response_text)
-                if response.status != 200:
-                    _LOGGER.error("Failed to set manual color: %d", response.status)
-        except Exception as e:
-            _LOGGER.error("Error setting manual color: %s", e)
+        await self._post_command("stat", params, "Set manual color")
 
     async def start_manual_color_simulation(self, duration=60):
-        """Start manual color simulation asynchronously."""
-        session = await self._get_session()
-        url = f"{self._url}/stat"
-        stimTime = self.nr_mins_to_formatted(duration)
-        data = {"action": 14, "cswi": "true", "ctime": stimTime}
-        try:
-            _LOGGER.debug(data)
-            async with session.post(url, data=data) as response:
-                if response.status != 200:
-                    _LOGGER.error(f"Failed to start manual color simulation: {response.status}")
-        except Exception as e:
-            _LOGGER.error(f"Error starting manual color simulation: {e}")
+        """Start manual color simulation."""
+        await self._post_command(
+            "stat", {"action": 14, "cswi": "true", "ctime": self.nr_mins_to_formatted(duration)},
+            "Start manual color simulation",
+        )
 
     async def stop_manual_color_simulation(self):
-        """Stop manual color simulation asynchronously."""
-        session = await self._get_session()
-        url = f"{self._url}/stat"
-        try:
-            async with session.post(url, data={"action": 14, "cswi": "false"}) as response:
-                if response.status != 200:
-                    _LOGGER.error(f"Failed to stop manual color simulation: {response.status}")
-            async with session.post(url, data={"action": 10}) as response:
-                if response.status != 200:
-                    _LOGGER.error(f"Failed to reset manual color: {response.status}")
-        except Exception as e:
-            _LOGGER.error(f"Error stopping manual color simulation: {e}")
+        """Stop manual color simulation and reset manual color."""
+        await self._post_command(
+            "stat", {"action": 14, "cswi": "false"}, "Stop manual color simulation"
+        )
+        await self._post_command("stat", {"action": 10}, "Reset manual color")
 
     async def set_profile(self, profile_name, friendly_profile_name):
-        """Set the active profile on the Helialux device."""
-        session = await self._get_session()
-        url = f"{self._url}/week.html"
-        profile_name_two = profile_name
-        _LOGGER.debug(f"Posting profile change to: {profile_name}")
-        _LOGGER.debug(f"Posting url: {url}")
+        """Set the selected profile for every day, preserving existing behavior."""
+        data = {"key": "BU", **{f"s{i}": profile_name for i in range(7)}}
+        await self._post_command(
+            "week.html", data, "Set profile",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        return True
 
-        # Prepare the data to send to the Helialux device
-        data = {
-            "key": "BU",
-            "s0": profile_name_two,
-            "s1": profile_name_two,
-            "s2": profile_name_two,
-            "s3": profile_name_two,
-            "s4": profile_name_two,
-            "s5": profile_name_two,
-            "s6": profile_name_two,
-        }
-
-        try:
-            # Set the Content-Type header to application/x-www-form-urlencoded
-            headers = {"Content-Type": "application/x-www-form-urlencoded"}
-            async with session.post(url, data=data, headers=headers) as response:
-                response_text = await response.text()
-                _LOGGER.debug(f"Response status: {response.status}")
-                _LOGGER.debug(f"Response text: {response_text}")
-                if response.status == 200:
-                    _LOGGER.debug(f"Successfully set profile to: {profile_name}")
-                    return True
-                else:
-                    _LOGGER.error(f"Failed to set profile: {response.status}")
-                    return False
-        except Exception as e:
-            _LOGGER.error(f"Error setting profile: {e}")
-            return False
-        
     async def start_manual_daytime_simulation(self, target_minutes, duration="01:00"):
-        """Start manual daytime simulation asynchronously.
-        
-        Args:
-            target_minutes: Time position in minutes since midnight (0-1440)
-            duration: How long to run the simulation in HH:MM format
-        """
-        session = await self._get_session()
-        url = f"{self._url}/stat"
-        
-        data = {
-            "action": 12,  # Action for daytime simulation
-            "ch5": target_minutes,  # Target time position in minutes since midnight
-            "tswi": "true",  # Enable daytime simulation
-            "ttime": duration,  # Duration in HH:MM format
-            "cswi": "false",  # Ensure color simulation is off
-            "ctime": "01:00",  # Default color simulation time (not used)
-            "pwdWarn": 0  # Password warning (if applicable)
-        }
-        
-        try:
-            _LOGGER.debug(f"Starting manual daytime simulation with data: {data}")
-            async with session.post(url, data=data) as response:
-                response_text = await response.text()
-                _LOGGER.debug(f"Response: {response_text}")
-                if response.status != 200:
-                    _LOGGER.error(f"Failed to start manual daytime simulation: {response.status}")
-        except Exception as e:
-            _LOGGER.error(f"Error starting manual daytime simulation: {e}")
+        """Start daytime simulation at a specified time and duration."""
+        await self._post_command(
+            "stat", {
+                "action": 12, "ch5": target_minutes, "tswi": "true",
+                "ttime": duration, "cswi": "false", "ctime": "01:00", "pwdWarn": 0,
+            }, "Start daytime simulation",
+        )
 
     async def update_daytime_simulation_position(self, target_minutes, duration="01:00"):
-        """Update the position of an active manual daytime simulation.
-        
-        Args:
-            target_minutes: New time position in minutes since midnight (0-1440)
-            duration: Duration in HH:MM format
-        """
-        session = await self._get_session()
-        url = f"{self._url}/stat"
-        
-        data = {
-            "action": 12,  # Action for daytime simulation
-            "ch5": target_minutes,  # New target time position
-            "tswi": "true",  # Keep simulation active
-            "ttime": duration,  # Duration in HH:MM format
-            "cswi": "false",  # Ensure color simulation is off
-            "ctime": "01:00",  # Default color simulation time (not used)
-            "pwdWarn": 0  # Password warning (if applicable)
-        }
-        
-        try:
-            _LOGGER.debug(f"Updating daytime simulation position with data: {data}")
-            async with session.post(url, data=data) as response:
-                response_text = await response.text()
-                _LOGGER.debug(f"Response: {response_text}")
-                if response.status != 200:
-                    _LOGGER.error(f"Failed to update daytime simulation position: {response.status}")
-        except Exception as e:
-            _LOGGER.error(f"Error updating daytime simulation position: {e}")
+        """Update the position using the same controller command as start."""
+        await self.start_manual_daytime_simulation(target_minutes, duration)
 
     async def stop_manual_daytime_simulation(self):
-        """Stop manual daytime simulation asynchronously."""
-        session = await self._get_session()
-        url = f"{self._url}/stat"
-        
-        data = {
-            "action": 12,  # Action for daytime simulation
-            "tswi": "false",  # Disable daytime simulation
-            "ttime": "01:00",  # Default time (not used)
-            "cswi": "false",  # Ensure color simulation is off
-            "ctime": "01:00",  # Default color simulation time (not used)
-            "pwdWarn": 0  # Password warning (if applicable)
-        }
-        
-        try:
-            _LOGGER.debug(f"Stopping manual daytime simulation with data: {data}")
-            async with session.post(url, data=data) as response:
-                if response.status != 200:
-                    _LOGGER.error(f"Failed to stop manual daytime simulation: {response.status}")
-        except Exception as e:
-            _LOGGER.error(f"Error stopping manual daytime simulation: {e}")
+        """Stop daytime simulation."""
+        await self._post_command(
+            "stat", {
+                "action": 12, "tswi": "false", "ttime": "01:00",
+                "cswi": "false", "ctime": "01:00", "pwdWarn": 0,
+            }, "Stop daytime simulation",
+        )

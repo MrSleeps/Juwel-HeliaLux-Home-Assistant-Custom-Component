@@ -2,7 +2,8 @@ import logging
 from datetime import timedelta
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from .const import DOMAIN, CONF_TANK_HOST, CONF_TANK_NAME, CONF_TANK_PROTOCOL, CONF_UPDATE_INTERVAL
-from .pyhelialux.pyHelialux import Controller as Helialux
+from .pyhelialux.pyHelialux import Controller as Helialux, HelialuxError
+from homeassistant.exceptions import HomeAssistantError
 import asyncio
 from homeassistant.util import slugify
 
@@ -22,8 +23,16 @@ class JuwelHelialuxCoordinator(DataUpdateCoordinator):
         self.tank_protocol = tank_protocol
         self.tank_name = tank_name  # Store original name
         self.tank_slug = slugify(tank_name)  # Store slugified version
-        self._manual_override = False
-        self._override_until = None
+        self._io_lock = asyncio.Lock()
+        self._command_lock = asyncio.Lock()
+        self._last_read_ok = False
+        # Persistent number entities restore their values here, independent of
+        # entity IDs and the replaceable controller data snapshot.
+        self.simulation_settings = {
+            "manual_color_simulation_duration": 12.0,
+            "manual_daytime_simulation_duration": 1.0,
+            "daytime_simulation_position": 12.0,
+        }
         _LOGGER.debug("Initializing Coordinator - Tank Name: %s, Tank Slug: %s", tank_name, self.tank_slug)
 
         url = f"{self.tank_protocol}://{self.tank_host}"
@@ -43,21 +52,35 @@ class JuwelHelialuxCoordinator(DataUpdateCoordinator):
         }
         _LOGGER.debug("Device info created with name: %s", tank_name)
 
-    async def set_manual_override(self, active: bool, duration: int = 5):
-        """Control manual override mode."""
-        self._manual_override = active
-        if active:
-            self._override_until = asyncio.get_event_loop().time() + duration
-            _LOGGER.debug("Manual override active for %s seconds", duration)
-        else:
-            self._override_until = None
-            _LOGGER.debug("Manual override deactivated")
+    def simulation_minutes(self, key):
+        """Return a stored simulation setting in minutes."""
+        minutes = int(self.simulation_settings[key] * 60)
+        minimum = 0 if key == "daytime_simulation_position" else 1
+        return max(minimum, min(1440, minutes))
+
+    async def async_execute_command(self, command, *, settle=0.5):
+        """Serialize commands with polling and read back device state."""
+        async with self._command_lock:
+            try:
+                async with self._io_lock:
+                    await command()
+                    if settle:
+                        await asyncio.sleep(settle)
+            except HelialuxError as err:
+                raise HomeAssistantError(str(err)) from err
+            # Do not hold the I/O lock here: the refresh needs it too.
+            await self.async_refresh()
+            if not self._last_read_ok:
+                raise HomeAssistantError(
+                    "Controller accepted the command, but its state could not be read back"
+                )
 
     async def async_config_entry_first_refresh(self):
         """Fetch initial data and store device info."""
         await self.async_refresh()
 
-        device_info = await self.helialux.device_info()
+        async with self._io_lock:
+            device_info = await self.helialux.device_info()
         _LOGGER.debug("Fetched device info: %s", device_info)
 
         if device_info:
@@ -69,18 +92,13 @@ class JuwelHelialuxCoordinator(DataUpdateCoordinator):
 
     async def _async_update_data(self):
         """Fetch the latest data from the Helialux device."""
-        if self._manual_override and self._override_until:
-            if asyncio.get_event_loop().time() < self._override_until:
-                _LOGGER.debug("Skipping update due to manual override")
-                return self.data
-            else:
-                self._manual_override = False
-                self._override_until = None
-
+        self._last_read_ok = False
         try:
-            status_data = await self.helialux.get_status()
-            profile_data = await self.helialux.get_profiles()
+            async with self._io_lock:
+                status_data = await self.helialux.get_status()
+                profile_data = await self.helialux.get_profiles()
 
+            self._last_read_ok = isinstance(status_data, dict) and isinstance(profile_data, dict)
             if not isinstance(status_data, dict):
                 _LOGGER.error("Invalid status data format")
                 status_data = {}
@@ -105,5 +123,6 @@ class JuwelHelialuxCoordinator(DataUpdateCoordinator):
             return merged_data
 
         except Exception as e:
+            self._last_read_ok = False
             _LOGGER.error("Error fetching data: %s", e)
             return self.data or {}

@@ -42,8 +42,8 @@ class JuwelHelialuxSensor(CoordinatorEntity, SensorEntity):
     async def async_added_to_hass(self):
         """Called when the entity is added to Home Assistant."""
         try:
+            await super().async_added_to_hass()
             self.async_write_ha_state()
-            await self.coordinator.async_request_refresh()
             
             _LOGGER.debug("Entity initialization complete for %s", self.name)
             _LOGGER.debug("Coordinator data: %s", self.coordinator.data)
@@ -197,7 +197,6 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     if coordinator.data is None:
         coordinator.data = {}
 
-    await coordinator.async_config_entry_first_refresh()
     _LOGGER.debug("Coordinator data before entity creation: %s", coordinator.data)
 
     main_sensor = JuwelHelialuxSensor(coordinator, tank_name)
@@ -212,4 +211,4 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         JuwelHelialuxAttributeSensor(coordinator, tank_name, "device_time", default_value="00:00"),
     ]
 
-    async_add_entities([main_sensor, profiles_sensor] + attribute_sensors, True)
+    async_add_entities([main_sensor, profiles_sensor] + attribute_sensors)
