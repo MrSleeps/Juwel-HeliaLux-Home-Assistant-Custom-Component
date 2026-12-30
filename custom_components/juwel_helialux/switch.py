@@ -1,5 +1,7 @@
 import logging
+from homeassistant.core import callback
 from homeassistant.components.switch import SwitchEntity
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import slugify
 from .const import DOMAIN
 import asyncio
@@ -17,14 +19,14 @@ async def async_setup_entry(hass, entry, async_add_entities):
         HelialuxManualDaytimeSimulationSwitch(coordinator, tank_name, tank_id)
     ]
 
-    async_add_entities(switches, update_before_add=True)
+    async_add_entities(switches)
 
 
-class HelialuxSwitch(SwitchEntity):
+class HelialuxSwitch(CoordinatorEntity, SwitchEntity):
     """Base class for Helialux switches."""
 
     def __init__(self, coordinator, tank_name, tank_id, attribute):
-        self.coordinator = coordinator
+        super().__init__(coordinator)
         self.tank_name = tank_name
         self.tank_id = tank_id
         self._state = False
@@ -43,15 +45,16 @@ class HelialuxSwitch(SwitchEntity):
         """Turn the switch off."""
         raise NotImplementedError
 
+    @callback
+    def _handle_coordinator_update(self):
+        """Write the state the coordinator just fetched."""
+        self._update_state()
+        self.async_write_ha_state()
+
     @property
     def is_on(self):
         """Return True if switch is on."""
         return self._state
-
-    async def async_update(self):
-        """Update switch state from coordinator."""
-        await self.coordinator.async_refresh()
-        self._update_state()
 
     def _update_state(self):
         """Update internal state from coordinator data."""

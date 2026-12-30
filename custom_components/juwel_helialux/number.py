@@ -20,7 +20,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         HelialuxDaytimeSimulationPosition(hass, coordinator, entry, tank_name, tank_id)
     ]
 
-    async_add_entities(numbers, update_before_add=True)
+    async_add_entities(numbers)
 
 
 class HelialuxNumberEntity(NumberEntity):
@@ -58,11 +58,6 @@ class HelialuxNumberEntity(NumberEntity):
         self.async_write_ha_state()
         await self._store.async_save({"value": self._state})
         _LOGGER.debug(f"Set {self.entity_id} to {value} {self._attr_native_unit_of_measurement}")
-
-    async def async_update(self):
-        """Update the state from HA data."""
-        await self.coordinator.async_refresh()
-        self._update_state()
 
     def _update_state(self):
         """Update internal state from coordinator data."""
