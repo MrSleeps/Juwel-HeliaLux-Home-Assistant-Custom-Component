@@ -1,6 +1,6 @@
 import logging
 from datetime import timedelta
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from .const import DOMAIN, CONF_TANK_HOST, CONF_TANK_NAME, CONF_TANK_PROTOCOL, CONF_UPDATE_INTERVAL
 from .pyhelialux.pyHelialux import Controller as Helialux
 import asyncio
@@ -80,30 +80,24 @@ class JuwelHelialuxCoordinator(DataUpdateCoordinator):
         try:
             status_data = await self.helialux.get_status()
             profile_data = await self.helialux.get_profiles()
+        except Exception as err:
+            raise UpdateFailed(f"{self.tank_host} is unreachable: {err}") from err
 
-            if not isinstance(status_data, dict):
-                _LOGGER.error("Invalid status data format")
-                status_data = {}
-            if not isinstance(profile_data, dict):
-                _LOGGER.error("Invalid profile data format")
-                profile_data = {}
+        if not isinstance(status_data, dict) or not isinstance(profile_data, dict):
+            raise UpdateFailed(f"{self.tank_host} returned no usable data")
 
-            merged_data = {
-                "current_profile": status_data.get("currentProfile", "offline"),
-                "device_time": status_data.get("deviceTime", "00:00"),
-                "white": status_data.get("currentWhite", 0),
-                "blue": status_data.get("currentBlue", 0),
-                "green": status_data.get("currentGreen", 0),
-                "red": status_data.get("currentRed", 0),
-                "manualColorSimulationEnabled": status_data.get("manualColorSimulationEnabled", False),
-                "manualDaytimeSimulationEnabled": status_data.get("manualDaytimeSimulationEnabled", False),
-                "available_profiles": profile_data.get("available_profiles", []),
-                "full_profile_names": profile_data.get("full_profile_names", []),
-            }
+        merged_data = {
+            "current_profile": status_data.get("currentProfile", "offline"),
+            "device_time": status_data.get("deviceTime", "00:00"),
+            "white": status_data.get("currentWhite", 0),
+            "blue": status_data.get("currentBlue", 0),
+            "green": status_data.get("currentGreen", 0),
+            "red": status_data.get("currentRed", 0),
+            "manualColorSimulationEnabled": status_data.get("manualColorSimulationEnabled", False),
+            "manualDaytimeSimulationEnabled": status_data.get("manualDaytimeSimulationEnabled", False),
+            "available_profiles": profile_data.get("available_profiles", []),
+            "full_profile_names": profile_data.get("full_profile_names", []),
+        }
 
-            _LOGGER.debug("Merged data: %s", merged_data)
-            return merged_data
-
-        except Exception as e:
-            _LOGGER.error("Error fetching data: %s", e)
-            return self.data or {}
+        _LOGGER.debug("Merged data: %s", merged_data)
+        return merged_data

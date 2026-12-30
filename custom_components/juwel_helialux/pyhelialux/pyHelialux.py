@@ -92,10 +92,10 @@ class Controller:
                 if response.status == 200:
                     return await response.text()
                 else:
-                    _LOGGER.error(f"Failed to fetch statusvars.js: {response.status}")
+                    _LOGGER.debug("Failed to fetch statusvars.js: %s", response.status)
                     return None
         except Exception as e:
-            _LOGGER.error(f"Error fetching statusvars.js: {e}")
+            _LOGGER.debug("Error fetching statusvars.js: %s", e)
             return None
 
     async def _wpvars(self):
@@ -107,10 +107,10 @@ class Controller:
                 if response.status == 200:
                     return await response.text()
                 else:
-                    _LOGGER.error(f"Failed to fetch wpvars.js: {response.status}")
+                    _LOGGER.debug("Failed to fetch wpvars.js: %s", response.status)
                     return None
         except Exception as e:
-            _LOGGER.error(f"Error fetching wpvars.js: {e}")
+            _LOGGER.debug("Error fetching wpvars.js: %s", e)
             return None
 
     async def _fetch_vars(self, filename):

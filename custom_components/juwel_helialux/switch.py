@@ -44,6 +44,11 @@ class HelialuxSwitch(SwitchEntity):
         raise NotImplementedError
 
     @property
+    def available(self):
+        """Return True if the coordinator last reached the device."""
+        return self.coordinator.last_update_success
+
+    @property
     def is_on(self):
         """Return True if switch is on."""
         return self._state
