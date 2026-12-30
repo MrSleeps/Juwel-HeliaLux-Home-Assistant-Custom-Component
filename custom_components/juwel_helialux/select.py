@@ -34,6 +34,11 @@ class JuwelHelialuxProfileSelect(CoordinatorEntity, SelectEntity):
         _LOGGER.debug("Device info for select entity %s: %s", self._attr_unique_id, self._attr_device_info)
 
     @property
+    def available(self):
+        """Do not offer a stale profile list as a writable selection."""
+        return super().available and self.coordinator.profiles_available
+
+    @property
     def options(self):
         """Return available profile options (clean names for display)."""
         return self.coordinator.data.get("available_profiles", [])
@@ -46,6 +51,8 @@ class JuwelHelialuxProfileSelect(CoordinatorEntity, SelectEntity):
     async def async_select_option(self, option: str):
         """Change the profile and read back controller state."""
         async def command():
+            if not self.coordinator.profiles_available:
+                raise HomeAssistantError("The controller profile list is unavailable")
             clean_names = self.coordinator.data.get("available_profiles", [])
             full_names = self.coordinator.data.get("full_profile_names", [])
             if option not in clean_names or len(clean_names) != len(full_names):

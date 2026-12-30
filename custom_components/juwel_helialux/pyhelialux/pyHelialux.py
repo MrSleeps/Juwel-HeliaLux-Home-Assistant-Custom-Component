@@ -102,10 +102,10 @@ class Controller:
                 if response.status == 200:
                     return await response.text()
                 else:
-                    _LOGGER.error(f"Failed to fetch statusvars.js: {response.status}")
+                    _LOGGER.debug("Failed to fetch statusvars.js: %s", response.status)
                     return None
         except Exception as e:
-            _LOGGER.error(f"Error fetching statusvars.js: {e}")
+            _LOGGER.debug("Error fetching statusvars.js: %r", e)
             return None
 
     async def _wpvars(self):
@@ -117,10 +117,10 @@ class Controller:
                 if response.status == 200:
                     return await response.text()
                 else:
-                    _LOGGER.error(f"Failed to fetch wpvars.js: {response.status}")
+                    _LOGGER.debug("Failed to fetch wpvars.js: %s", response.status)
                     return None
         except Exception as e:
-            _LOGGER.error(f"Error fetching wpvars.js: {e}")
+            _LOGGER.debug("Error fetching wpvars.js: %r", e)
             return None
 
     async def _fetch_vars(self, filename):
@@ -190,6 +190,8 @@ class Controller:
             # Full profile names (with prefixes) for device communication
             full_profile_names = [f"P{i+1} | {name}" for i, name in enumerate(clean_profile_names)]
             profile_selection = wpvars.get("profsel", [])
+            if not isinstance(profile_selection, list):
+                raise HelialuxError("Invalid controller profile selection")
 
             # Debug the profile names
             _LOGGER.debug("Clean profile names: %s", clean_profile_names)

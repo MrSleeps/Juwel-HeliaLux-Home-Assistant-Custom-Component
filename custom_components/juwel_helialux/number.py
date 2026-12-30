@@ -127,10 +127,16 @@ class HelialuxDaytimeSimulationPosition(HelialuxNumberEntity):
     async def async_set_native_value(self, value):
         """Update a running simulation before saving the requested position."""
         value = self._validated_value(value)
-        if self.coordinator.data.get("manualDaytimeSimulationEnabled") == "On":
+        if (
+            self.coordinator.last_update_success
+            and self.coordinator.data.get("manualDaytimeSimulationEnabled") == "On"
+        ):
             async def command():
                 # Another command may have stopped the simulation while we waited.
-                if self.coordinator.data.get("manualDaytimeSimulationEnabled") != "On":
+                if (
+                    not self.coordinator.last_update_success
+                    or self.coordinator.data.get("manualDaytimeSimulationEnabled") != "On"
+                ):
                     return
                 controller = self.coordinator.helialux
                 duration = self.coordinator.simulation_minutes("manual_daytime_simulation_duration")

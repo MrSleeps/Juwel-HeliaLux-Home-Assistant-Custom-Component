@@ -18,31 +18,56 @@ class HomeAssistantError(Exception):
     pass
 
 
+class UpdateFailed(Exception):
+    pass
+
+
 class Coordinator:
     def __init__(self, hass, logger, name, update_interval):
         self.hass = hass
         self.update_interval = update_interval
+        self.last_update_success = True
+        self.listeners = []
 
     async def async_refresh(self):
-        self.data = await self._async_update_data()
+        try:
+            self.data = await self._async_update_data()
+        except UpdateFailed:
+            self.last_update_success = False
+        else:
+            self.last_update_success = True
+        for listener in self.listeners:
+            listener()
 
 
 class CoordinatorEntity:
     def __init__(self, coordinator):
         self.coordinator = coordinator
         self.subscribed = False
+        self.reported_states = []
+
+    @property
+    def available(self):
+        return self.coordinator.last_update_success
 
     async def async_added_to_hass(self):
         self.subscribed = True
+        self.coordinator.listeners.append(self._handle_coordinator_update)
 
     def _handle_coordinator_update(self):
         self.async_write_ha_state()
 
     def async_write_ha_state(self):
-        pass
+        self.reported_states.append(
+            "unavailable" if not self.available else getattr(self, "is_on", None)
+        )
 
 
 class Entity:
+    @property
+    def available(self):
+        return True
+
     def async_write_ha_state(self):
         pass
 
@@ -75,13 +100,14 @@ doubles = {
     "_helialux_test": package,
     "homeassistant": module("homeassistant", __path__=[]),
     "homeassistant.components": module("homeassistant.components", __path__=[]),
+    "homeassistant.components.binary_sensor": module("homeassistant.components.binary_sensor", BinarySensorEntity=Entity),
     "homeassistant.components.light": module("homeassistant.components.light", LightEntity=Entity, ColorMode=types.SimpleNamespace(RGBW="rgbw")),
     "homeassistant.components.number": module("homeassistant.components.number", NumberEntity=Entity),
     "homeassistant.components.switch": module("homeassistant.components.switch", SwitchEntity=Entity),
     "homeassistant.components.select": module("homeassistant.components.select", SelectEntity=Entity),
     "homeassistant.components.sensor": module("homeassistant.components.sensor", SensorEntity=Entity, SensorStateClass=types.SimpleNamespace(MEASUREMENT="measurement"), SensorEntityDescription=lambda **kw: kw),
     "homeassistant.helpers": module("homeassistant.helpers", __path__=[]),
-    "homeassistant.helpers.update_coordinator": module("homeassistant.helpers.update_coordinator", DataUpdateCoordinator=Coordinator, CoordinatorEntity=CoordinatorEntity),
+    "homeassistant.helpers.update_coordinator": module("homeassistant.helpers.update_coordinator", DataUpdateCoordinator=Coordinator, CoordinatorEntity=CoordinatorEntity, UpdateFailed=UpdateFailed),
     "homeassistant.helpers.entity_platform": module("homeassistant.helpers.entity_platform", AddEntitiesCallback=object),
     "homeassistant.helpers.entity": module("homeassistant.helpers.entity", EntityCategory=types.SimpleNamespace(CONFIG="config")),
     "homeassistant.helpers.device_registry": module("homeassistant.helpers.device_registry", DeviceInfo=dict),
@@ -100,6 +126,7 @@ with patch.dict(sys.modules, doubles):
     switch = importlib.import_module("_helialux_test.switch")
     number = importlib.import_module("_helialux_test.number")
     sensor = importlib.import_module("_helialux_test.sensor")
+    binary_sensor = importlib.import_module("_helialux_test.binary_sensor")
     select = importlib.import_module("_helialux_test.select")
 
 
@@ -311,6 +338,112 @@ class EntityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entity.current_option, "Night")
         with self.assertRaises(HomeAssistantError):
             await entity.async_select_option("Missing")
+
+    async def test_status_outage_retains_last_confirmed_state_and_recovers(self):
+        """Reproduce the 20:48 false off/on while simulation stays active."""
+        self.controller.channels = [64, 90, 21, 21]
+        self.controller.manual = True
+        await self.coordinator.async_refresh()
+        entity = light.JuwelHelialuxLight(self.coordinator, "Tank")
+        sim = switch.HelialuxManualColorSimulationSwitch(self.coordinator, "Tank", "tank")
+        binary = binary_sensor.ManualColorSimulationBinarySensor(self.coordinator, "tank")
+        binary.name = "Simulation"
+        day_sim = switch.HelialuxManualDaytimeSimulationSwitch(self.coordinator, "Tank", "tank")
+        profile = select.JuwelHelialuxProfileSelect(self.coordinator, "Tank")
+        for e in (entity, sim, binary, day_sim, profile):
+            await e.async_added_to_hass()
+        original = self.coordinator.data.copy()
+        status = await self.controller.get_status()
+        profiles = self.controller.get_profiles
+        self.controller.get_profiles = AsyncMock(wraps=profiles)
+        self.controller.get_status = AsyncMock(side_effect=[None, status])
+
+        await self.coordinator.async_refresh()
+        self.assertEqual(self.coordinator.data, original)
+        self.assertEqual(self.controller.get_profiles.await_count, 0)
+        self.assertTrue(self.controller.manual)
+        for e in (entity, sim, binary, day_sim, profile):
+            self.assertFalse(e.available)
+            self.assertEqual(e.reported_states[-1], "unavailable")
+
+        await self.coordinator.async_refresh()
+        self.assertTrue(entity.available)
+        self.assertTrue(entity.is_on)
+        self.assertTrue(sim.is_on)
+        self.assertTrue(binary.is_on)
+        self.assertTrue(profile.available)
+        self.assertEqual(entity.reported_states, ["unavailable", True])
+        self.assertEqual(sim.reported_states, ["unavailable", True])
+
+    async def test_initial_status_failure_and_invalid_status_do_not_publish_defaults(self):
+        for value in (None, {}, {"currentWhite": 12}, client.HelialuxError("malformed")):
+            with self.subTest(value=value):
+                self.controller.get_status = AsyncMock(
+                    side_effect=value if isinstance(value, Exception) else None,
+                    return_value=value,
+                )
+                await self.coordinator.async_refresh()
+                self.assertFalse(self.coordinator.last_update_success)
+                self.assertEqual(self.coordinator.data, {})
+
+    async def test_local_position_setting_remains_available_offline(self):
+        self.controller.daytime = True
+        await self.coordinator.async_refresh()
+        self.controller.get_status = AsyncMock(return_value=None)
+        self.controller.update_daytime_simulation_position = AsyncMock()
+        await self.coordinator.async_refresh()
+        entry = types.SimpleNamespace(entry_id="test", data={})
+        helper = number.HelialuxDaytimeSimulationPosition(None, self.coordinator, entry, "Tank", "tank")
+        self.assertTrue(helper.available)
+        await helper.async_set_native_value(9.5)
+        self.assertEqual(helper.native_value, 9.5)
+        self.assertEqual(self.coordinator.simulation_minutes("daytime_simulation_position"), 570)
+        self.controller.update_daytime_simulation_position.assert_not_awaited()
+
+    async def test_profile_outage_isolated_and_recovers(self):
+        await self.coordinator.async_refresh()
+        entity = light.JuwelHelialuxLight(self.coordinator, "Tank")
+        profiles = sensor.JuwelHelialuxProfilesSensor(self.coordinator, "Tank", "profiles")
+        picker = select.JuwelHelialuxProfileSelect(self.coordinator, "Tank")
+        current = sensor.JuwelHelialuxAttributeSensor(self.coordinator, "Tank", "current_profile")
+        self.controller.channels = [25, 50, 0, 0]
+        self.controller.profile = "Night"
+        original_profiles = self.controller.get_profiles
+        self.controller.get_profiles = AsyncMock(return_value=None)
+        with self.assertLogs(coordinator._LOGGER, level="WARNING") as logs:
+            await self.coordinator.async_refresh()
+            await self.coordinator.async_refresh()
+        self.assertEqual(len(logs.records), 1)
+        self.assertTrue(entity.available)
+        self.assertTrue(current.available)
+        self.assertEqual(current.state, "Night")
+        self.assertTrue(entity.is_on)
+        self.assertFalse(profiles.available)
+        self.assertFalse(picker.available)
+        self.assertEqual(picker.options, ["Day", "Night"])
+        with self.assertRaisesRegex(HomeAssistantError, "profile list is unavailable"):
+            await picker.async_select_option("Day")
+
+        await entity.async_turn_on(brightness=128)
+        self.assertTrue(entity.available)
+        self.assertEqual(self.controller.channels, [25, 50, 0, 0])
+        self.controller.get_profiles = original_profiles
+        await self.coordinator.async_refresh()
+        self.assertTrue(profiles.available)
+        self.assertTrue(picker.available)
+
+    async def test_profile_exception_and_malformed_list_leave_status_available(self):
+        self.controller.channels = [10, 20, 30, 40]
+        for value in (client.HelialuxError("bad profile"), OSError("timeout"), {}, {"available_profiles": ["Day"], "full_profile_names": []}):
+            with self.subTest(value=value):
+                self.controller.get_profiles = AsyncMock(
+                    side_effect=value if isinstance(value, Exception) else None,
+                    return_value=value,
+                )
+                await self.coordinator.async_refresh()
+                self.assertTrue(self.coordinator.last_update_success)
+                self.assertFalse(self.coordinator.profiles_available)
+                self.assertEqual(self.coordinator.data["red"], 40)
 
     async def test_combined_sensor_registers_listener(self):
         entity = sensor.JuwelHelialuxSensor(self.coordinator, "Tank")

@@ -165,6 +165,11 @@ class JuwelHelialuxProfilesSensor(CoordinatorEntity, SensorEntity):
         self._attr_device_info = coordinator.device_info
 
     @property
+    def available(self):
+        """Only report the profile count when its source is current."""
+        return super().available and self.coordinator.profiles_available
+
+    @property
     def state(self):
         """Return the number of available profiles."""
         if not self.coordinator.data:
