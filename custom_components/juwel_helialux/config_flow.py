@@ -3,7 +3,17 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 import logging
 
-from .const import DOMAIN, CONF_TANK_HOST, CONF_TANK_NAME, CONF_TANK_PROTOCOL, CONF_UPDATE_INTERVAL
+from .const import (
+    DOMAIN,
+    CONF_TANK_HOST,
+    CONF_TANK_NAME,
+    CONF_TANK_PROTOCOL,
+    CONF_UPDATE_INTERVAL,
+    CONF_UPDATE_INTERVAL_SECONDS,
+    DEFAULT_UPDATE_INTERVAL_SECONDS,
+    MIN_UPDATE_INTERVAL_SECONDS,
+    MAX_UPDATE_INTERVAL_SECONDS,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -21,8 +31,6 @@ class JuwelHelialuxConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 unique_id = f"{user_input[CONF_TANK_PROTOCOL]}://{user_input[CONF_TANK_HOST]}"
                 await self.async_set_unique_id(unique_id)
                 self._abort_if_unique_id_configured()
-                if CONF_UPDATE_INTERVAL not in user_input:
-                    user_input[CONF_UPDATE_INTERVAL] = 1
 
                 return self.async_create_entry(
                     title=user_input[CONF_TANK_NAME],
@@ -33,7 +41,6 @@ class JuwelHelialuxConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Required(CONF_TANK_PROTOCOL, default="http"): vol.In(["http", "https"]),
             vol.Required(CONF_TANK_HOST): str,
             vol.Required(CONF_TANK_NAME): str,
-            vol.Required(CONF_UPDATE_INTERVAL, default=1): vol.All(vol.Coerce(int), vol.Range(min=1)),
         })
 
         return self.async_show_form(
@@ -141,7 +148,18 @@ class JuwelHelialuxOptionsFlow(config_entries.OptionsFlow):
             vol.Required(CONF_TANK_PROTOCOL, default=self._config_entry.data.get(CONF_TANK_PROTOCOL)): vol.In(["http", "https"]),
             vol.Required(CONF_TANK_HOST, default=self._config_entry.data.get(CONF_TANK_HOST)): str,
             vol.Required(CONF_TANK_NAME, default=self._config_entry.data.get(CONF_TANK_NAME)): str,
-            vol.Optional(CONF_UPDATE_INTERVAL, default=self._config_entry.data.get(CONF_UPDATE_INTERVAL, 1)): vol.All(vol.Coerce(int), vol.Range(min=1)),
+            vol.Optional(
+                CONF_UPDATE_INTERVAL_SECONDS,
+                default=self._config_entry.data.get(
+                    CONF_UPDATE_INTERVAL_SECONDS,
+                    self._config_entry.options.get(
+                        CONF_UPDATE_INTERVAL_SECONDS, DEFAULT_UPDATE_INTERVAL_SECONDS
+                    ),
+                ),
+            ): vol.All(
+                vol.Coerce(int),
+                vol.Range(min=MIN_UPDATE_INTERVAL_SECONDS, max=MAX_UPDATE_INTERVAL_SECONDS),
+            ),
         })
 
         return self.async_show_form(

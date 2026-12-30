@@ -3,13 +3,12 @@ from homeassistant.components.light import (
     LightEntity,
     ColorMode,
 )
-from datetime import timedelta
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import slugify
-from .const import DOMAIN, CONF_UPDATE_INTERVAL
+from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -18,8 +17,6 @@ async def async_setup_entry(
 ):
     """Set up the Juwel Helialux light platform."""
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    update_interval = entry.data.get(CONF_UPDATE_INTERVAL, 1)
-    coordinator.update_interval = timedelta(seconds=15)
 
     _LOGGER.debug("Coordinator contents: %s", dir(coordinator))
 

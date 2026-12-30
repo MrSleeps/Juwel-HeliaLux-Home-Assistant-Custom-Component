@@ -11,12 +11,12 @@ _LOGGER = logging.getLogger(__name__)
 class JuwelHelialuxCoordinator(DataUpdateCoordinator):
     """Class to manage fetching data from the Juwel Helialux device."""
 
-    def __init__(self, hass, tank_host, tank_protocol, tank_name, update_interval):
+    def __init__(self, hass, tank_host, tank_protocol, tank_name, update_interval_seconds):
         super().__init__(
             hass,
             _LOGGER,
             name="Juwel Helialux Sensor",
-            update_interval=timedelta(minutes=update_interval),
+            update_interval=timedelta(seconds=update_interval_seconds),
         )
         self.tank_host = tank_host
         self.tank_protocol = tank_protocol

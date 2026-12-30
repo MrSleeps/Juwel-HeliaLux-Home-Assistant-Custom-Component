@@ -9,7 +9,7 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.util import slugify
-from .const import DOMAIN, CONF_TANK_HOST, CONF_TANK_NAME, CONF_TANK_PROTOCOL, CONF_UPDATE_INTERVAL
+from .const import DOMAIN, CONF_TANK_HOST, CONF_TANK_NAME, CONF_TANK_PROTOCOL
 from .coordinator import JuwelHelialuxCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -189,7 +189,6 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     tank_name = config_entry.data[CONF_TANK_NAME]
     tank_host = config_entry.data[CONF_TANK_HOST]
     tank_protocol = config_entry.data[CONF_TANK_PROTOCOL]
-    update_interval = config_entry.data.get(CONF_UPDATE_INTERVAL, 1)
     
     # Get coordinator from hass.data
     coordinator = hass.data[DOMAIN][config_entry.entry_id]
