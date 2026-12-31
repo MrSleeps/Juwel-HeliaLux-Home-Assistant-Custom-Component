@@ -53,8 +53,12 @@ class JuwelHelialuxProfileSelect(CoordinatorEntity, SelectEntity):
         async def command():
             if not self.coordinator.profiles_available:
                 raise HomeAssistantError("The controller profile list is unavailable")
-            clean_names = self.coordinator.data.get("available_profiles", [])
-            full_names = self.coordinator.data.get("full_profile_names", [])
+            # Names or slot order may have changed on the controller since
+            # the cached list was fetched. Validate before sending a command.
+            self.coordinator.invalidate_profiles()
+            profiles = await self.coordinator.async_read_profiles()
+            clean_names = profiles["available_profiles"]
+            full_names = profiles["full_profile_names"]
             if option not in clean_names or len(clean_names) != len(full_names):
                 raise HomeAssistantError(f"Invalid or unavailable profile: {option}")
             full_name = full_names[clean_names.index(option)]

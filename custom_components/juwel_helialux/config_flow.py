@@ -133,7 +133,7 @@ class JuwelHelialuxOptionsFlow(config_entries.OptionsFlow):
     async def async_step_init(self, user_input=None):
         if user_input is not None:
             new_data = {**self._config_entry.data, **user_input}
-            self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)
+            self.hass.config_entries.async_update_entry(self._config_entry, data=new_data, options=user_input)
 
             return self.async_create_entry(title="", data=user_input)
 

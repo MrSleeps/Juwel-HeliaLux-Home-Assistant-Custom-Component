@@ -48,6 +48,8 @@ You'll have your sensors listed above and a new light (light.tankname_light) to 
 
 ## Things to be aware of
 
+The configured update interval (in minutes, default 1) controls lighting status polling. Profile lists are cached for up to five minutes between status polls and refreshed following profile changes or communication failures. Selecting a profile validates its current slot before sending the command. Temporary status read failures are retried once; if both attempts fail, the affected entities become unavailable until a successful read. Local simulation settings remain available and do not poll the controller.
+
 The Juwel Helialux unit is a bit clunky and is easily overloaded (mine at least). So when you are changing colours it can get overloaded and not do what you want it to do. 
 
 **The controller website will cancel out all your changes if you visit the website manually! This includes embedding the page in Home Assistant (any time the controller website is opened it will take control of the controller and do its own thing).**

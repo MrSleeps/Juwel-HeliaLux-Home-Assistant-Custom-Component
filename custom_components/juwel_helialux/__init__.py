@@ -23,7 +23,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     tank_name = entry.data.get("tank_name", "Default Tank")
     tank_host = entry.data[CONF_TANK_HOST]
     tank_protocol = entry.data.get(CONF_TANK_PROTOCOL, "http")
-    update_interval = entry.options.get(CONF_UPDATE_INTERVAL, 30)
+    update_interval = entry.options.get(CONF_UPDATE_INTERVAL, entry.data.get(CONF_UPDATE_INTERVAL, 1))
 
     _LOGGER.debug(f"Config entry tank_name: {tank_name}")
     _LOGGER.debug(f"Config entry data: {entry.data}")
@@ -42,7 +42,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     except Exception as e:
         _LOGGER.error("Error forwarding platform setup: %s", e)
 
+    entry.async_on_unload(entry.add_update_listener(async_reload_entry))
     return True
+
+
+async def async_reload_entry(hass, entry):
+    """Apply changed integration options immediately."""
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass, entry):
@@ -52,7 +58,9 @@ async def async_unload_entry(hass, entry):
     )
 
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id, None)
+        coordinator = hass.data[DOMAIN].pop(entry.entry_id, None)
+        if coordinator is not None:
+            await coordinator.helialux.close()
         _LOGGER.debug("Config entry unloaded and coordinator removed")
     else:
         _LOGGER.warning("Failed to unload some platforms for config entry: %s", entry.entry_id)

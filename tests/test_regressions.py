@@ -128,6 +128,7 @@ with patch.dict(sys.modules, doubles):
     sensor = importlib.import_module("_helialux_test.sensor")
     binary_sensor = importlib.import_module("_helialux_test.binary_sensor")
     select = importlib.import_module("_helialux_test.select")
+    integration = importlib.import_module("_helialux_test.__init__")
 
 
 class Response:
@@ -202,6 +203,21 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(client.HelialuxError, "profile response"):
             await self.controller.get_profiles()
 
+    async def test_read_errors_keep_endpoint_and_transport_reason(self):
+        session = Session(503)
+        session.get = lambda url: Response(session.status)
+        self.controller._session = session
+        with self.assertRaisesRegex(client.HelialuxError, "statusvars.js: HTTP 503"):
+            await self.controller.get_status()
+        session.status = 200
+        with self.assertRaisesRegex(client.HelialuxError, "wpvars.js: empty response"):
+            await self.controller.get_profiles()
+        def fail(url):
+            raise asyncio.TimeoutError()
+        session.get = fail
+        with self.assertRaisesRegex(client.HelialuxError, "statusvars.js: request timed out"):
+            await self.controller.get_status()
+
     async def test_valid_status_and_profile_parsing(self):
         self.controller._statusvars = AsyncMock(return_value="brightness=[1,2,3,4];profile='Day';csimact=1;tsimact=0;tsimtime=90;")
         result = await self.controller.get_status()
@@ -267,6 +283,9 @@ class EntityTests(unittest.IsolatedAsyncioTestCase):
         self.coordinator = coordinator.JuwelHelialuxCoordinator(None, "mock", "http", "Tank", 1)
         self.controller = FakeController()
         self.coordinator.helialux = self.controller
+        retry_delay = patch.object(coordinator, "STATUS_RETRY_DELAY", 0)
+        retry_delay.start()
+        self.addCleanup(retry_delay.stop)
 
     async def test_light_commands_read_back_and_preserve_last_color(self):
         entity = light.JuwelHelialuxLight(self.coordinator, "Tank")
@@ -356,7 +375,7 @@ class EntityTests(unittest.IsolatedAsyncioTestCase):
         status = await self.controller.get_status()
         profiles = self.controller.get_profiles
         self.controller.get_profiles = AsyncMock(wraps=profiles)
-        self.controller.get_status = AsyncMock(side_effect=[None, status])
+        self.controller.get_status = AsyncMock(side_effect=[None, None, status])
 
         await self.coordinator.async_refresh()
         self.assertEqual(self.coordinator.data, original)
@@ -374,6 +393,52 @@ class EntityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(profile.available)
         self.assertEqual(entity.reported_states, ["unavailable", True])
         self.assertEqual(sim.reported_states, ["unavailable", True])
+
+    async def test_single_status_failure_retries_without_unavailability(self):
+        self.controller.channels = [64, 90, 21, 21]
+        self.controller.manual = True
+        await self.coordinator.async_refresh()
+        entity = light.JuwelHelialuxLight(self.coordinator, "Tank")
+        await entity.async_added_to_hass()
+        status = await self.controller.get_status()
+        self.controller.get_status = AsyncMock(side_effect=[client.HelialuxError("timeout"), status])
+        await self.coordinator.async_refresh()
+        self.assertEqual(self.controller.get_status.await_count, 2)
+        self.assertTrue(entity.available)
+        self.assertEqual(entity.reported_states, [True])
+
+    async def test_profile_cache_expires_and_revalidates_before_selection(self):
+        self.controller.get_profiles = AsyncMock(wraps=self.controller.get_profiles)
+        with patch.object(coordinator, "monotonic", return_value=100) as clock:
+            await self.coordinator.async_refresh()
+            await self.coordinator.async_refresh()
+            self.assertEqual(self.controller.get_profiles.await_count, 1)
+            clock.return_value = 401
+            await self.coordinator.async_refresh()
+            self.assertEqual(self.controller.get_profiles.await_count, 2)
+            self.controller.get_profiles.return_value = {
+                "available_profiles": ["Night", "Day"],
+                "full_profile_names": ["P1 | Night", "P2 | Day"],
+            }
+            self.controller.set_profile = AsyncMock(wraps=self.controller.set_profile)
+            picker = select.JuwelHelialuxProfileSelect(self.coordinator, "Tank")
+            await picker.async_select_option("Night")
+            self.controller.set_profile.assert_awaited_once_with("P1 | Night", "Night")
+            self.assertEqual(picker.options, ["Night", "Day"])
+
+    async def test_local_number_entities_do_not_poll_on_setup_or_periodically(self):
+        entry = types.SimpleNamespace(entry_id="test", data={"tank_name": "Tank"})
+        hass = types.SimpleNamespace(data={number.DOMAIN: {"test": self.coordinator}})
+        added = []
+        def add(entities, update_before_add=False):
+            self.assertFalse(update_before_add)
+            added.extend(entities)
+        await number.async_setup_entry(hass, entry, add)
+        self.assertEqual(len(added), 3)
+        for entity in added:
+            self.assertFalse(entity._attr_should_poll)
+            await entity.async_added_to_hass()
+        self.assertEqual(self.controller.reads, 0)
 
     async def test_initial_status_failure_and_invalid_status_do_not_publish_defaults(self):
         for value in (None, {}, {"currentWhite": 12}, client.HelialuxError("malformed")):
@@ -410,6 +475,7 @@ class EntityTests(unittest.IsolatedAsyncioTestCase):
         self.controller.profile = "Night"
         original_profiles = self.controller.get_profiles
         self.controller.get_profiles = AsyncMock(return_value=None)
+        self.coordinator.invalidate_profiles()
         with self.assertLogs(coordinator._LOGGER, level="WARNING") as logs:
             await self.coordinator.async_refresh()
             await self.coordinator.async_refresh()
@@ -468,6 +534,29 @@ class EntityTests(unittest.IsolatedAsyncioTestCase):
     def test_color_only_preserves_brightness_and_black_is_valid(self):
         self.assertEqual(light.resolve_rgbw((128, 0, 0, 0), (0, 255, 0, 0)), (0, 128, 0, 0))
         self.assertEqual(light.resolve_rgbw((128, 0, 0, 0), (0, 0, 0, 0)), (0, 0, 0, 0))
+
+
+class SetupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_configured_interval_and_unload(self):
+        for data_interval, options, expected in ((None, {}, 1), (2, {}, 2), (2, {"update_interval": 3}, 3)):
+            with self.subTest(data_interval=data_interval, options=options):
+                data = {"tank_host": "mock", "tank_name": "Tank"}
+                if data_interval is not None:
+                    data["update_interval"] = data_interval
+                entry = types.SimpleNamespace(entry_id="test", data=data, options=options,
+                    async_on_unload=lambda callback: None, add_update_listener=lambda callback: callback)
+                hass = types.SimpleNamespace(data={}, config_entries=types.SimpleNamespace(
+                    async_forward_entry_setups=AsyncMock(), async_unload_platforms=AsyncMock(return_value=True),
+                    async_reload=AsyncMock()))
+                with patch.object(coordinator.JuwelHelialuxCoordinator, "async_config_entry_first_refresh", new_callable=AsyncMock):
+                    await integration.async_setup_entry(hass, entry)
+                active = hass.data[number.DOMAIN]["test"]
+                self.assertEqual(active.update_interval.total_seconds(), expected * 60)
+                active.helialux.close = AsyncMock()
+                await integration.async_reload_entry(hass, entry)
+                hass.config_entries.async_reload.assert_awaited_once_with("test")
+                await integration.async_unload_entry(hass, entry)
+                active.helialux.close.assert_awaited_once()
 
 
 if __name__ == "__main__":

@@ -6,9 +6,13 @@ from .const import DOMAIN, CONF_TANK_HOST, CONF_TANK_NAME, CONF_TANK_PROTOCOL, C
 from .pyhelialux.pyHelialux import Controller as Helialux, HelialuxError
 from homeassistant.exceptions import HomeAssistantError
 import asyncio
+from time import monotonic
 from homeassistant.util import slugify
 
 _LOGGER = logging.getLogger(__name__)
+
+STATUS_RETRY_DELAY = 1
+PROFILE_REFRESH_INTERVAL = 300
 
 class JuwelHelialuxCoordinator(DataUpdateCoordinator):
     """Class to manage fetching data from the Juwel Helialux device."""
@@ -26,6 +30,7 @@ class JuwelHelialuxCoordinator(DataUpdateCoordinator):
         self.tank_slug = slugify(tank_name)  # Store slugified version
         self._io_lock = asyncio.Lock()
         self._command_lock = asyncio.Lock()
+        self._profiles_fetched_at = None
         # Persistent number entities restore their values here, independent of
         # entity IDs and the replaceable controller data snapshot.
         self.simulation_settings = {
@@ -92,65 +97,89 @@ class JuwelHelialuxCoordinator(DataUpdateCoordinator):
 
     @property
     def profiles_available(self):
-        """Whether the latest successful status update also read profiles."""
+        """Whether a successfully fetched profile list is still usable."""
         return self.last_update_success and bool(
             (self.data or {}).get("profiles_available", False)
         )
 
-    async def _async_update_data(self):
-        """Update lighting status; retain cached profiles on isolated failure."""
-        async with self._io_lock:
+    async def _async_read_status(self):
+        """Retry a failed read once without inventing device state."""
+        for attempt in range(2):
             try:
                 status_data = await self.helialux.get_status()
-            except (HelialuxError, ClientError, OSError) as err:
-                raise UpdateFailed(f"{self.tank_host}: status request failed: {err!r}") from err
-
-            # Never publish zero/off defaults on a failed or incomplete read.
-            # The coordinator retains its previous data when UpdateFailed is raised.
-            if (
-                not isinstance(status_data, dict)
-                or any(
-                    type(status_data.get(key)) is not int
-                    or not 0 <= status_data[key] <= 100
-                    for key in ("currentWhite", "currentBlue", "currentGreen", "currentRed")
-                )
-                or any(
-                    status_data.get(key) not in ("On", "Off")
-                    for key in ("manualColorSimulationEnabled", "manualDaytimeSimulationEnabled")
-                )
-            ):
-                raise UpdateFailed(f"{self.tank_host}: no usable lighting status")
-
-            # Fetch profiles only after a valid status response. This is a
-            # separate endpoint: a failure must not disable light control.
-            profile_error = None
-            try:
-                profile_data = await self.helialux.get_profiles()
                 if (
-                    not isinstance(profile_data, dict)
-                    or not isinstance(profile_data.get("available_profiles"), list)
-                    or not isinstance(profile_data.get("full_profile_names"), list)
-                    or len(profile_data["available_profiles"]) != len(profile_data["full_profile_names"])
-                    or not all(
-                        isinstance(name, str)
-                        for key in ("available_profiles", "full_profile_names")
-                        for name in profile_data[key]
+                    not isinstance(status_data, dict)
+                    or any(
+                        type(status_data.get(key)) is not int
+                        or not 0 <= status_data[key] <= 100
+                        for key in ("currentWhite", "currentBlue", "currentGreen", "currentRed")
+                    )
+                    or any(
+                        status_data.get(key) not in ("On", "Off")
+                        for key in ("manualColorSimulationEnabled", "manualDaytimeSimulationEnabled")
                     )
                 ):
-                    raise HelialuxError("No usable profile list")
+                    raise HelialuxError("No usable lighting status")
+                return status_data
             except (HelialuxError, ClientError, OSError) as err:
-                profile_error = err
+                if attempt == 1:
+                    raise UpdateFailed(
+                        f"{self.tank_host}: status read failed after retry: {err!r}"
+                    ) from err
+                _LOGGER.debug("Status read from %s failed; retrying: %r", self.tank_host, err)
+                await asyncio.sleep(STATUS_RETRY_DELAY)
 
+    def invalidate_profiles(self):
+        """Revalidate the cached profile list on the next status refresh."""
+        self._profiles_fetched_at = None
+
+    async def async_read_profiles(self):
+        """Read and validate the profile mapping; caller holds the I/O lock."""
+        profile_data = await self.helialux.get_profiles()
+        if (
+            not isinstance(profile_data, dict)
+            or not isinstance(profile_data.get("available_profiles"), list)
+            or not isinstance(profile_data.get("full_profile_names"), list)
+            or len(profile_data["available_profiles"]) != len(profile_data["full_profile_names"])
+            or not all(
+                isinstance(name, str)
+                for key in ("available_profiles", "full_profile_names")
+                for name in profile_data[key]
+            )
+        ):
+            raise HelialuxError("No usable profile list")
+        return profile_data
+
+    async def _async_update_data(self):
+        """Poll lighting status; refresh the profile list less frequently."""
         previous = self.data or {}
-        if profile_error is not None:
-            if previous.get("profiles_available") is not False:
-                _LOGGER.warning("Could not fetch profiles from %s: %r", self.tank_host, profile_error)
-            profile_data = {
-                "available_profiles": previous.get("available_profiles", []),
-                "full_profile_names": previous.get("full_profile_names", []),
-            }
-        elif previous.get("profiles_available") is False:
-            _LOGGER.info("Profile list recovered from %s", self.tank_host)
+        profile_data = {
+            "available_profiles": previous.get("available_profiles", []),
+            "full_profile_names": previous.get("full_profile_names", []),
+        }
+        profiles_available = previous.get("profiles_available", False)
+        async with self._io_lock:
+            status_data = await self._async_read_status()
+            # Profile names rarely change. Retry failed lists on the next poll,
+            # and revalidate after a status outage or an externally changed profile.
+            if (
+                not profiles_available
+                or not self.last_update_success
+                or self._profiles_fetched_at is None
+                or monotonic() - self._profiles_fetched_at >= PROFILE_REFRESH_INTERVAL
+                or status_data.get("currentProfile") != previous.get("current_profile")
+            ):
+                try:
+                    profile_data = await self.async_read_profiles()
+                except (HelialuxError, ClientError, OSError) as err:
+                    if previous.get("profiles_available") is not False:
+                        _LOGGER.warning("Could not fetch profiles from %s: %r", self.tank_host, err)
+                    profiles_available = False
+                else:
+                    self._profiles_fetched_at = monotonic()
+                    if previous.get("profiles_available") is False:
+                        _LOGGER.info("Profile list recovered from %s", self.tank_host)
+                    profiles_available = True
 
         merged_data = {
             "current_profile": status_data.get("currentProfile", "offline"),
@@ -163,7 +192,7 @@ class JuwelHelialuxCoordinator(DataUpdateCoordinator):
             "manualDaytimeSimulationEnabled": status_data["manualDaytimeSimulationEnabled"],
             "available_profiles": profile_data["available_profiles"],
             "full_profile_names": profile_data["full_profile_names"],
-            "profiles_available": profile_error is None,
+            "profiles_available": profiles_available,
         }
         _LOGGER.debug("Merged data: %s", merged_data)
         return merged_data
