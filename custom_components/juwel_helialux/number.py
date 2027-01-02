@@ -21,11 +21,13 @@ async def async_setup_entry(hass, entry, async_add_entities):
         HelialuxDaytimeSimulationPosition(hass, coordinator, entry, tank_name, tank_id)
     ]
 
-    async_add_entities(numbers, update_before_add=True)
+    async_add_entities(numbers)
 
 
 class HelialuxNumberEntity(NumberEntity):
     """Base class for Helialux number entities."""
+
+    _attr_should_poll = False
 
     def __init__(self, hass, coordinator, entry, tank_name, tank_id, attribute, min_value, max_value, default_value, step=0.5, unit=UnitOfTime.HOURS):
         self.coordinator = coordinator
@@ -68,16 +70,6 @@ class HelialuxNumberEntity(NumberEntity):
         if not math.isfinite(number) or not self._attr_native_min_value <= number <= self._attr_native_max_value:
             raise HomeAssistantError("Simulation setting is out of range")
         return number
-
-    async def async_update(self):
-        """Update the state from HA data."""
-        await self.coordinator.async_refresh()
-        self._update_state()
-
-    def _update_state(self):
-        """Update internal state from coordinator data."""
-        # Override in child classes if needed
-        pass
 
     async def async_added_to_hass(self):
         """Load previously stored state when added to Home Assistant."""
@@ -147,9 +139,3 @@ class HelialuxDaytimeSimulationPosition(HelialuxNumberEntity):
 
             await self.coordinator.async_execute_command(command)
         await super().async_set_native_value(value)
-
-    def _update_state(self):
-        """Update from coordinator if needed."""
-        # If the device has a current simulated time position, we could read it here
-        # For now, we just maintain the last set value
-        pass

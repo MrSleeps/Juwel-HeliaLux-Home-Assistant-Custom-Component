@@ -93,35 +93,30 @@ class Controller:
                 raise HelialuxError(f"Invalid controller variable: {match['name']}") from err
         return output
 
-    async def _statusvars(self):
-        """Fetch statusvars.js asynchronously."""
+    async def _read_vars(self, filename):
+        """Fetch a read-only endpoint, preserving the failure reason."""
         session = await self._get_session()
-        url = f"{self._url}/statusvars.js"
+        url = f"{self._url}/{filename}"
         try:
             async with session.get(url) as response:
-                if response.status == 200:
-                    return await response.text()
-                else:
-                    _LOGGER.debug("Failed to fetch statusvars.js: %s", response.status)
-                    return None
-        except Exception as e:
-            _LOGGER.debug("Error fetching statusvars.js: %r", e)
-            return None
+                if response.status != 200:
+                    raise HelialuxError(f"{filename}: HTTP {response.status}")
+                content = await response.text()
+                if not content.strip():
+                    raise HelialuxError(f"{filename}: empty response")
+                return content
+        except asyncio.TimeoutError as err:
+            raise HelialuxError(f"{filename}: request timed out") from err
+        except (aiohttp.ClientError, OSError, UnicodeError) as err:
+            raise HelialuxError(f"{filename}: {type(err).__name__}: {err}") from err
+
+    async def _statusvars(self):
+        """Fetch statusvars.js asynchronously."""
+        return await self._read_vars("statusvars.js")
 
     async def _wpvars(self):
         """Fetch wpvars.js asynchronously."""
-        session = await self._get_session()
-        url = f"{self._url}/wpvars.js"
-        try:
-            async with session.get(url) as response:
-                if response.status == 200:
-                    return await response.text()
-                else:
-                    _LOGGER.debug("Failed to fetch wpvars.js: %s", response.status)
-                    return None
-        except Exception as e:
-            _LOGGER.debug("Error fetching wpvars.js: %r", e)
-            return None
+        return await self._read_vars("wpvars.js")
 
     async def _fetch_vars(self, filename):
         """Generic function to fetch and parse a JavaScript-based variable file."""
@@ -216,7 +211,11 @@ class Controller:
         """Fetch and return device hardware information."""
         devvars_text = await self._fetch_vars("devvars.js")
         _LOGGER.debug(f"Raw devvars.js content: {devvars_text}")  # Debug log
-        statusvars_text = await self._statusvars()
+        try:
+            statusvars_text = await self._statusvars()
+        except HelialuxError as err:
+            _LOGGER.debug("Could not fetch optional device status metadata: %s", err)
+            statusvars_text = None
         _LOGGER.debug(f"Raw statusvars.js content: {statusvars_text}")  # Debug log
 
         if not devvars_text:
